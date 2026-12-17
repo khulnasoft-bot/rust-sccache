@@ -6,7 +6,7 @@ use axum::{
     extract::{ConnectInfo, Path, RawQuery, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
@@ -28,6 +28,8 @@ const WORKER_COLUMNS: &str = "id, hostname, operating_system, architecture, rust
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(ui_index))
+        .route("/ui", get(ui_index))
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/v1/metrics", get(metrics))
@@ -48,6 +50,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/aws/instances", get(aws_instances))
         .route("/api/v1/integrations", get(integrations))
         .route("/api/v1/events", get(events))
+        .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/projects/{project_id}", delete(delete_project))
         .layer(RequestBodyLimitLayer::new(65_536))
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(TraceLayer::new_for_http())
@@ -55,6 +59,25 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn rate_limit(State(state): State<AppState>, request: Request<Body>, next: Next) -> Response {
+    if let Some(expected) = state.rachce_token_hash {
+        let provided = request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(|token| Sha256::digest(token.as_bytes()));
+        let authorized = provided
+            .map(|digest| {
+                use subtle::ConstantTimeEq;
+                let bytes: [u8; 32] = digest.into();
+                bytes.ct_eq(&expected).into()
+            })
+            .unwrap_or(false);
+        if !authorized {
+            return ApiError::Unauthorized.into_response();
+        }
+    }
+
     let client_ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -90,6 +113,178 @@ struct HealthResponse {
     status: &'static str,
     service: &'static str,
     version: &'static str,
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn ui_index(State(state): State<AppState>) -> impl IntoResponse {
+    let workers = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT count(*), count(*) FILTER (WHERE last_heartbeat_at >= now() - interval '90 seconds'), count(*) FILTER (WHERE last_heartbeat_at < now() - interval '90 seconds') FROM public.control_plane_workers WHERE revoked_at IS NULL",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or((0, 0, 0));
+
+    let projects: i64 = sqlx::query_scalar("SELECT count(*) FROM public.control_plane_projects")
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+
+    let db_status = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .map(|_| "connected")
+        .unwrap_or("unavailable");
+
+    let mut provider_rows = String::new();
+    let providers = [
+        ("neon_postgres", "connected".to_string(), true),
+        (
+            "aurora_dsql",
+            state
+                .providers
+                .aurora_dsql_endpoint
+                .as_ref()
+                .map(|_| "configured_no_telemetry".to_string())
+                .unwrap_or_else(|| "not_configured".to_string()),
+            state.providers.aurora_dsql_configured(),
+        ),
+        (
+            "aurora_postgres",
+            state
+                .providers
+                .aurora_postgres_url
+                .as_ref()
+                .map(|_| "configured_no_telemetry".to_string())
+                .unwrap_or_else(|| "not_configured".to_string()),
+            state.providers.aurora_postgres_configured(),
+        ),
+        (
+            "dynamodb",
+            state
+                .providers
+                .dynamodb_table
+                .as_ref()
+                .map(|_| "configured_no_telemetry".to_string())
+                .unwrap_or_else(|| "not_configured".to_string()),
+            state.providers.dynamodb_configured(),
+        ),
+        (
+            "opensearch_serverless",
+            state
+                .providers
+                .opensearch_serverless_endpoint
+                .as_ref()
+                .map(|_| "configured_no_telemetry".to_string())
+                .unwrap_or_else(|| "not_configured".to_string()),
+            state.providers.opensearch_serverless_configured(),
+        ),
+        (
+            "s3_tables",
+            state
+                .providers
+                .s3_tables_bucket
+                .as_ref()
+                .map(|_| "configured_no_telemetry".to_string())
+                .unwrap_or_else(|| "not_configured".to_string()),
+            state.providers.s3_tables_configured(),
+        ),
+        (
+            "s3_vectors",
+            state
+                .providers
+                .s3_vectors_bucket
+                .as_ref()
+                .map(|_| "configured_no_telemetry".to_string())
+                .unwrap_or_else(|| "not_configured".to_string()),
+            state.providers.s3_vectors_configured(),
+        ),
+        (
+            "aws_cache",
+            state.providers.cache_status().to_string(),
+            state.providers.cache_configured(),
+        ),
+        (
+            "aws_s3",
+            state.providers.s3_status().to_string(),
+            state.providers.s3_configured(),
+        ),
+        (
+            "aws_ec2",
+            state.providers.aws_status().to_string(),
+            state.providers.aws_configured(),
+        ),
+    ];
+    for (name, status, configured) in providers {
+        let badge = if configured { "configured" } else { "off" };
+        provider_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td></tr>",
+            html_escape(name),
+            html_escape(&status),
+            badge,
+            badge
+        ));
+    }
+
+    let body = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RustCache Control Plane</title>
+  <style>
+    :root {{ color-scheme: dark; --bg:#090b0e; --card:#12161b; --border:#27303a; --text:#edf2f7; --muted:#9aa7b5; --ok:#7dd3a7; }}
+    body {{ margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--text); }}
+    main {{ max-width: 980px; margin: 0 auto; padding: 40px 20px; }}
+    .muted {{ color:var(--muted); }}
+    .grid {{ display:grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin: 24px 0; }}
+    .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }}
+    .value {{ font-size:28px; font-weight:600; margin-top:6px; }}
+    table {{ width:100%; border-collapse: collapse; background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; }}
+    th, td {{ text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); font-size:14px; }}
+    th {{ color:var(--muted); font-weight:500; }}
+    .pill {{ padding:2px 8px; border-radius:999px; border:1px solid var(--border); font-size:12px; }}
+    .pill.configured {{ color:var(--ok); border-color:#2e5a46; }}
+    .pill.off {{ color:var(--muted); }}
+    a {{ color:var(--ok); }}
+  </style>
+</head>
+<body>
+  <main>
+    <p class="muted">RustCache · native Rust renderer</p>
+    <h1>Control plane</h1>
+    <p class="muted">Server-rendered status page. Admin JSON APIs remain under <code>/api/v1/*</code>.</p>
+    <div class="grid">
+      <div class="card"><div class="muted">Database</div><div class="value">{db}</div></div>
+      <div class="card"><div class="muted">Workers</div><div class="value">{workers}</div></div>
+      <div class="card"><div class="muted">Healthy</div><div class="value">{healthy}</div></div>
+      <div class="card"><div class="muted">Projects</div><div class="value">{projects}</div></div>
+    </div>
+    <h2>Providers</h2>
+    <table>
+      <thead><tr><th>Provider</th><th>Status</th><th>Config</th></tr></thead>
+      <tbody>{provider_rows}</tbody>
+    </table>
+    <p class="muted" style="margin-top:20px">Health: <a href="/health">/health</a> · Ready: <a href="/ready">/ready</a></p>
+  </main>
+</body>
+</html>"#,
+        db = html_escape(db_status),
+        workers = workers.0,
+        healthy = workers.1,
+        projects = projects,
+        provider_rows = provider_rows,
+    );
+
+    Html(body)
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -297,6 +492,7 @@ async fn cache_flush(
     State(state): State<AppState>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&headers, &state)?;
+    state.telemetry.cache_errors.add(1, &[]);
     if state.providers.cache_configured() {
         Err(ApiError::ServiceUnavailable(
             "cache_telemetry_unavailable",
@@ -727,11 +923,205 @@ async fn integrations(
             { "name": "opensearch_serverless", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.opensearch_serverless_endpoint), "purpose": configured("Amazon OpenSearch Serverless", state.providers.opensearch_serverless_configured()) },
             { "name": "s3_tables", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.s3_tables_bucket), "purpose": configured("Amazon S3 Tables", state.providers.s3_tables_configured()) },
             { "name": "s3_vectors", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.s3_vectors_bucket), "purpose": configured("Amazon S3 Vectors", state.providers.s3_vectors_configured()) },
-            { "name": "aws_ec2", "connected": false, "purpose": if state.providers.aws_configured() { "Worker infrastructure inventory · configured via OIDC" } else { "Worker infrastructure inventory" } },
-            { "name": "aws_elasticache", "connected": false, "purpose": if state.providers.cache_configured() { "Shared artifact cache · configured, no telemetry" } else { "Shared artifact cache" } },
-            { "name": "aws_s3", "connected": false, "purpose": if state.providers.s3_configured() { "Durable artifact storage · configured via OIDC" } else { "Durable artifact storage" } }
+            { "name": "aws_ec2", "connected": false, "status": state.providers.aws_status(), "purpose": if state.providers.aws_configured() { "Worker infrastructure inventory · configured via OIDC" } else { "Worker infrastructure inventory" } },
+            { "name": "aws_elasticache", "connected": false, "status": state.providers.cache_status(), "purpose": if state.providers.cache_configured() { "Shared artifact cache · configured, no telemetry" } else { "Shared artifact cache" } },
+            { "name": "aws_s3", "connected": false, "status": state.providers.s3_status(), "purpose": if state.providers.s3_configured() { "Durable artifact storage · configured via OIDC" } else { "Durable artifact storage" } }
         ]
     })))
+}
+
+#[derive(Debug, Serialize, FromRow)]
+struct ProjectRecord {
+    id: Uuid,
+    name: String,
+    slug: String,
+    storage_provider: String,
+    storage_bucket: Option<String>,
+    storage_prefix: String,
+    storage_region: Option<String>,
+    storage_endpoint: Option<String>,
+    cache_key_prefix: String,
+    lifecycle_days: Option<i32>,
+    metadata: Value,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectList {
+    items: Vec<ProjectRecord>,
+    next_offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateProjectRequest {
+    name: String,
+    slug: String,
+    #[serde(default = "default_storage_provider")]
+    storage_provider: String,
+    storage_bucket: Option<String>,
+    #[serde(default)]
+    storage_prefix: String,
+    storage_region: Option<String>,
+    storage_endpoint: Option<String>,
+    #[serde(default)]
+    cache_key_prefix: String,
+    lifecycle_days: Option<i32>,
+    #[serde(default = "empty_json_object")]
+    metadata: Value,
+}
+
+fn default_storage_provider() -> String {
+    "none".to_owned()
+}
+
+fn empty_json_object() -> Value {
+    json!({})
+}
+
+impl CreateProjectRequest {
+    fn validate(&self) -> Result<(), ApiError> {
+        let name = self.name.trim();
+        if name.is_empty() || name.len() > 128 {
+            return Err(ApiError::InvalidInput("name must be 1-128 characters."));
+        }
+        if !valid_slug(&self.slug) {
+            return Err(ApiError::InvalidInput(
+                "slug must be lowercase letters, numbers, and hyphens (3-64 chars).",
+            ));
+        }
+        if !["none", "s3", "r2", "gcs", "azure_blob", "local"]
+            .contains(&self.storage_provider.as_str())
+        {
+            return Err(ApiError::InvalidInput("storage_provider is not supported."));
+        }
+        validate_optional_text(&self.storage_bucket, 128)?;
+        validate_optional_text(&self.storage_region, 64)?;
+        validate_optional_text(&self.storage_endpoint, 256)?;
+        if self.storage_prefix.len() > 256 || self.cache_key_prefix.len() > 128 {
+            return Err(ApiError::InvalidInput(
+                "storage prefix values are too long.",
+            ));
+        }
+        if self
+            .lifecycle_days
+            .is_some_and(|value| !(1..=3650).contains(&value))
+        {
+            return Err(ApiError::InvalidInput(
+                "lifecycle_days must be between 1 and 3650.",
+            ));
+        }
+        validate_cache_config(&self.metadata)?;
+        Ok(())
+    }
+}
+
+fn valid_slug(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 64 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+}
+
+async fn list_projects(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Json<ProjectList>, ApiError> {
+    require_admin(&headers, &state)?;
+    let pagination = raw_query
+        .as_deref()
+        .map(serde_urlencoded::from_str::<Pagination>)
+        .transpose()
+        .map_err(|_| ApiError::InvalidInput("Invalid pagination query parameters."))?
+        .unwrap_or(Pagination {
+            limit: None,
+            offset: None,
+        });
+    let (limit, offset) = pagination.normalized()?;
+    let items = sqlx::query_as::<_, ProjectRecord>(
+        "SELECT id, name, slug, storage_provider, storage_bucket, storage_prefix, storage_region, storage_endpoint, cache_key_prefix, lifecycle_days, metadata, created_at, updated_at FROM public.control_plane_projects ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(database_error)?;
+    let next_offset = (items.len() as i64 == limit).then_some(offset + limit);
+    Ok(Json(ProjectList { items, next_offset }))
+}
+
+async fn create_project(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    payload: Result<Json<CreateProjectRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ProjectRecord>), ApiError> {
+    require_admin(&headers, &state)?;
+    let payload = payload.map_err(|_| ApiError::InvalidJson)?.0;
+    payload.validate()?;
+    let record = sqlx::query_as::<_, ProjectRecord>(
+        "INSERT INTO public.control_plane_projects (name, slug, storage_provider, storage_bucket, storage_prefix, storage_region, storage_endpoint, cache_key_prefix, lifecycle_days, metadata) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, name, slug, storage_provider, storage_bucket, storage_prefix, storage_region, storage_endpoint, cache_key_prefix, lifecycle_days, metadata, created_at, updated_at",
+    )
+    .bind(payload.name.trim())
+    .bind(&payload.slug)
+    .bind(&payload.storage_provider)
+    .bind(payload.storage_bucket.as_deref())
+    .bind(&payload.storage_prefix)
+    .bind(payload.storage_region.as_deref())
+    .bind(payload.storage_endpoint.as_deref())
+    .bind(&payload.cache_key_prefix)
+    .bind(payload.lifecycle_days)
+    .bind(&payload.metadata)
+    .fetch_one(&state.db)
+    .await
+    .map_err(database_error)?;
+
+    let mut tx = state.db.begin().await.map_err(database_error)?;
+    insert_audit(
+        &mut tx,
+        "admin",
+        "dashboard",
+        "project.created",
+        Some(&record.id.to_string()),
+        json!({"slug": record.slug, "storage_provider": record.storage_provider}),
+    )
+    .await?;
+    tx.commit().await.map_err(database_error)?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn delete_project(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&headers, &state)?;
+    let project_id = parse_worker_id(&project_id)?; // UUID format validation
+    let deleted = sqlx::query("DELETE FROM public.control_plane_projects WHERE id = $1")
+        .bind(project_id)
+        .execute(&state.db)
+        .await
+        .map_err(database_error)?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    let mut tx = state.db.begin().await.map_err(database_error)?;
+    insert_audit(
+        &mut tx,
+        "admin",
+        "dashboard",
+        "project.deleted",
+        Some(&project_id.to_string()),
+        json!({}),
+    )
+    .await?;
+    tx.commit().await.map_err(database_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn insert_audit(
@@ -884,9 +1274,10 @@ mod tests {
 
     fn test_state(admin_token: Option<&str>, requests_per_minute: u32) -> AppState {
         let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://user:pass@localhost/database")
             .expect("valid lazy pool URL");
-        AppState::new(db, admin_token, requests_per_minute)
+        AppState::new(db, admin_token, None, requests_per_minute)
     }
 
     fn test_state_with_providers(
@@ -895,9 +1286,10 @@ mod tests {
         providers: crate::providers::Providers,
     ) -> AppState {
         let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://user:pass@localhost/database")
             .expect("valid lazy pool URL");
-        AppState::with_providers(db, admin_token, requests_per_minute, providers)
+        AppState::with_providers(db, admin_token, None, requests_per_minute, providers)
     }
 
     #[tokio::test]
@@ -911,6 +1303,51 @@ mod tests {
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rachce_token_blocks_unauthorized_requests() {
+        use tower::ServiceExt;
+
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://user:pass@localhost/database")
+            .expect("valid lazy pool URL");
+        let app = router(AppState::new(db, None, Some("secret-rachce-token"), 300));
+
+        let request = axum::http::Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let request = axum::http::Request::builder()
+            .uri("/health")
+            .header("authorization", "Bearer secret-rachce-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ui_route_renders_native_html() {
+        use tower::ServiceExt;
+
+        let app = router(test_state(None, 300));
+        let request = axum::http::Request::builder()
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("RustCache Control Plane"));
+        assert!(body.contains("native Rust renderer"));
     }
 
     #[tokio::test]
@@ -1011,6 +1448,49 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["error"]["code"], "cache_telemetry_unavailable");
+    }
+
+    #[tokio::test]
+    async fn integrations_report_configured_data_services() {
+        use tower::ServiceExt;
+
+        let token = "a-random-32-byte-minimum-admin-token-value";
+        let app = router(test_state_with_providers(
+            Some(token),
+            300,
+            crate::providers::Providers {
+                aurora_dsql_endpoint: Some("dsql.example".to_owned()),
+                aurora_postgres_url: Some("postgres://example".to_owned()),
+                dynamodb_table: Some("rustcache".to_owned()),
+                opensearch_serverless_endpoint: Some("https://search.example".to_owned()),
+                s3_tables_bucket: Some("tables-bucket".to_owned()),
+                s3_vectors_bucket: Some("vectors-bucket".to_owned()),
+                ..Default::default()
+            },
+        ));
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/integrations")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let items = value["items"].as_array().unwrap();
+        assert!(items.iter().any(|item| {
+            item["name"] == "aurora_dsql" && item["status"] == "configured_no_telemetry"
+        }));
+        assert!(items.iter().any(|item| {
+            item["name"] == "s3_vectors" && item["status"] == "configured_no_telemetry"
+        }));
+        assert!(
+            items
+                .iter()
+                .any(|item| { item["name"] == "dynamodb" && item["connected"] == false })
+        );
     }
 
     #[tokio::test]

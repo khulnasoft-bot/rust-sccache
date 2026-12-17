@@ -5,23 +5,16 @@ mod error;
 mod providers;
 mod rate_limit;
 mod state;
+mod telemetry;
 
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
-
-use crate::{api::router, config::Config, state::AppState};
+use crate::{api::router, config::Config, state::AppState, telemetry::Telemetry};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    let telemetry = Telemetry::init()?;
 
     let config = Config::from_env()?;
     let pool = PgPoolOptions::new()
@@ -41,23 +34,44 @@ async fn main() -> Result<()> {
         );
     }
 
+    if config.rachce_token.is_some() {
+        tracing::info!("RACHCE_TOKEN is set; all incoming requests require bearer authentication");
+    }
+
     let state = AppState::new(
         pool,
         config.admin_token.as_deref(),
+        config.rachce_token.as_deref(),
         config.requests_per_minute,
     );
+    // expose OTEL cache counters on state for handlers
+    let state = state.with_telemetry(std::sync::Arc::new(telemetry));
+    let telemetry = state.telemetry.clone();
+
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("could not bind control-plane listener at {}", config.bind))?;
     tracing::info!(address = %config.bind, "RustCache control plane listening");
 
-    axum::serve(
+    let server = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("control-plane HTTP server failed")?;
+    .with_graceful_shutdown(shutdown_signal());
+
+    // Wait up to 30 seconds for open requests to finish, then flush telemetry.
+    let serve_result = tokio::time::timeout(std::time::Duration::from_secs(30), server).await;
+    match serve_result {
+        Ok(result) => result.context("control-plane HTTP server failed")?,
+        Err(_) => tracing::warn!("graceful drain timed out after 30s; forcing shutdown"),
+    }
+
+    // Flush held spans/metrics for up to 5 seconds.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || {
+        telemetry.shutdown();
+    }))
+    .await;
+    tracing::info!("telemetry flushed; shutdown complete");
     Ok(())
 }
 

@@ -14,6 +14,7 @@ export const iconMap: Record<string, IconType> = {
   "Build workers": Cpu,
   "AWS infrastructure": Cloud,
   Integrations: Plug,
+  Projects: Boxes,
   Configurations: SlidersHorizontal,
   Logs: Terminal,
   Alerts: Bell,
@@ -27,7 +28,7 @@ export const navigationGroups = [
   },
   {
     label: "OPERATIONS",
-    items: ["Build workers", "AWS infrastructure", "Integrations", "Configurations"],
+    items: ["Build workers", "AWS infrastructure", "Integrations", "Projects", "Configurations"],
   },
   {
     label: "OBSERVABILITY",

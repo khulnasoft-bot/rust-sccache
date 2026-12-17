@@ -68,6 +68,53 @@ Vercel CLI (project must be linked first): `pnpm dlx vercel@latest link` then ad
 
 `RUSTCACHE_CACHE_PROVIDER`, `RUSTCACHE_MEMORY_SERVER`, `S3_BUCKET_NAME`, `AWS_REGION`, and `AWS_ROLE_ARN` control which providers the Rust API reports as configured. Configured backends without a telemetry client are reported as `configured_no_telemetry` with `null` metrics — no values are invented. AWS inventory itself is read by the dashboard via OIDC.
 
+## Managing cache storage lifecycle rules
+
+S3-compatible storage can expire old cache objects automatically. This controls storage growth and cost.
+
+- **Docker/MinIO:** `deployments/docker/docker-compose.yml` runs `mc ilm rule add --expire-days ${CACHE_LIFECYCLE_DAYS:-30}` during bucket initialization. Set `CACHE_LIFECYCLE_DAYS` before `docker compose up`.
+- **AWS S3:** apply a bucket lifecycle rule (example):
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "rustcache-expire",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "rustcache/" },
+      "Expiration": { "Days": 30 }
+    }
+  ]
+}
+```
+
+```sh
+aws s3api put-bucket-lifecycle-configuration \
+  --bucket "$S3_BUCKET_NAME" \
+  --lifecycle-configuration file://lifecycle.json
+```
+
+- **Per-project config:** each project stores optional `lifecycle_days` in the control plane (UI: Projects page). Use it as the source of truth when applying bucket/prefix lifecycle rules for that project.
+
+## Docker (S3-compatible)
+
+`deployments/docker/docker-compose.yml` starts Postgres + MinIO (S3-compatible) + the control plane:
+
+```sh
+docker compose -f deployments/docker/docker-compose.yml up --build
+```
+
+Set `CONTROL_PLANE_ADMIN_TOKEN` and/or `RACHCE_TOKEN` in your shell before starting. When `RACHCE_TOKEN` is set, **every** incoming request must include `Authorization: Bearer <RACHCE_TOKEN>` or it is rejected with `401 Unauthorized`.
+
+## OpenTelemetry
+
+The control plane supports OTLP traces and metrics when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
+- **Traces:** distributed request spans (Axum/tracing).
+- **Metrics:** `rustcache.cache.hits`, `rustcache.cache.misses`, `rustcache.cache.stores`, `rustcache.cache.errors`, plus process CPU/memory gauges.
+- **Protocols:** `OTEL_EXPORTER_OTLP_PROTOCOL=grpc|http/protobuf|http/json` (http/https endpoints supported by OTLP exporter config).
+- **Shutdown:** on SIGTERM/SIGINT the server drains in-flight requests (up to 30s), then flushes telemetry (up to 5s).
+
 ## Control plane API
 
 See `API.md` for endpoints, auth, pagination, and error envelopes. Public endpoints: `GET /health`, `GET /ready`. All `/api/v1/*` routes require `Authorization: Bearer <CONTROL_PLANE_ADMIN_TOKEN>`.

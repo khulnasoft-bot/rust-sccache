@@ -6,6 +6,7 @@ pub struct Config {
     pub bind: SocketAddr,
     pub database_url: String,
     pub admin_token: Option<String>,
+    pub rachce_token: Option<String>,
     pub requests_per_minute: u32,
 }
 
@@ -39,10 +40,20 @@ impl Config {
             }
         };
 
+        let rachce_token = match env::var("RACHCE_TOKEN") {
+            Ok(token) if !token.trim().is_empty() => Some(token),
+            Ok(_) => None,
+            Err(env::VarError::NotPresent) => None,
+            Err(error) => {
+                return Err(error).context("RACHCE_TOKEN is not valid Unicode");
+            }
+        };
+
         Ok(Self {
             bind,
             database_url,
             admin_token,
+            rachce_token,
             requests_per_minute,
         })
     }

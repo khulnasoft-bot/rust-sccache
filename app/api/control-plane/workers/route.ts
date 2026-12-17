@@ -1,3 +1,5 @@
+export const runtime = "nodejs"
+
 import { NextRequest } from "next/server"
 import { parseRegisterInput, registerWorker } from "@/lib/control-plane"
 import { readJsonBody, withWorkerAction } from "@/lib/server-action"

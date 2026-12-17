@@ -1,3 +1,5 @@
+export const runtime = "nodejs"
+
 import { NextRequest } from "next/server"
 import { revokeWorker } from "@/lib/control-plane"
 import { withWorkerAction } from "@/lib/server-action"

@@ -67,6 +67,27 @@ export type EventListPayload = {
   next_offset: number | null
 }
 
+export type ProjectRecord = {
+  id: string
+  name: string
+  slug: string
+  storage_provider: string
+  storage_bucket: string | null
+  storage_prefix: string
+  storage_region: string | null
+  storage_endpoint: string | null
+  cache_key_prefix: string
+  lifecycle_days: number | null
+  metadata: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export type ProjectListPayload = {
+  items: ProjectRecord[]
+  next_offset: number | null
+}
+
 export type CacheStatsPayload = {
   connected: boolean
   status: string
@@ -154,6 +175,7 @@ export type DashboardSnapshot = {
   storage?: StoragePayload
   aws?: AwsPayload
   integrations?: IntegrationsPayload
+  projects?: ProjectListPayload
 }
 
 export class ControlPlaneError extends Error {
@@ -194,7 +216,8 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/
 
 function adminToken(): string {
-  const token = process.env.CONTROL_PLANE_ADMIN_TOKEN
+  // RACHCE_TOKEN is the global bearer when the control plane enforces it.
+  const token = process.env.RACHCE_TOKEN || process.env.CONTROL_PLANE_ADMIN_TOKEN
   if (!token) {
     throw new ControlPlaneError(503, "Administrative access is not configured on the dashboard server.")
   }
@@ -304,6 +327,76 @@ export async function revokeWorker(workerId: string): Promise<void> {
   await requestJson<void>(workerIdPath(workerId), { method: "DELETE" })
 }
 
+export async function flushCache(): Promise<{ ok: boolean; message?: string }> {
+  // The control plane fails closed when no real flush client exists.
+  // A 204 would mean a real flush completed; 503 returns a structured error.
+  await requestJson<void>("/api/v1/cache/flush", { method: "POST", body: "{}" })
+  return { ok: true }
+}
+
+export type CreateProjectInput = {
+  name: string
+  slug: string
+  storage_provider: string
+  storage_bucket?: string
+  storage_prefix?: string
+  storage_region?: string
+  storage_endpoint?: string
+  cache_key_prefix?: string
+  lifecycle_days?: number
+}
+
+export function parseProjectInput(value: unknown): CreateProjectInput {
+  if (typeof value !== "object" || value === null) throw new ControlPlaneError(400, "A JSON object is required.")
+  const input = value as Record<string, unknown>
+  const name = input.name
+  const slug = input.slug
+  const provider = input.storage_provider ?? "none"
+  if (typeof name !== "string" || name.trim().length < 1 || name.trim().length > 128) {
+    throw new ControlPlaneError(400, "name must be 1-128 characters.")
+  }
+  if (typeof slug !== "string" || !/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(slug)) {
+    throw new ControlPlaneError(400, "slug must be lowercase letters, numbers, and hyphens (3-64 chars).")
+  }
+  if (typeof provider !== "string" || !["none", "s3", "r2", "gcs", "azure_blob", "local"].includes(provider)) {
+    throw new ControlPlaneError(400, "storage_provider is not supported.")
+  }
+  const opt = (key: string, max: number): string | undefined => {
+    const v = input[key]
+    if (v === undefined || v === null || v === "") return undefined
+    if (typeof v !== "string" || v.length > max) throw new ControlPlaneError(400, `${key} is invalid.`)
+    return v
+  }
+  const lifecycleRaw = input.lifecycle_days
+  let lifecycle_days: number | undefined
+  if (lifecycleRaw !== undefined && lifecycleRaw !== null && lifecycleRaw !== "") {
+    if (typeof lifecycleRaw !== "number" || !Number.isInteger(lifecycleRaw) || lifecycleRaw < 1 || lifecycleRaw > 3650) {
+      throw new ControlPlaneError(400, "lifecycle_days must be an integer between 1 and 3650.")
+    }
+    lifecycle_days = lifecycleRaw
+  }
+  return {
+    name: name.trim(),
+    slug,
+    storage_provider: provider,
+    storage_bucket: opt("storage_bucket", 128),
+    storage_prefix: (typeof input.storage_prefix === "string" ? input.storage_prefix : "") || "",
+    storage_region: opt("storage_region", 64),
+    storage_endpoint: opt("storage_endpoint", 256),
+    cache_key_prefix: (typeof input.cache_key_prefix === "string" ? input.cache_key_prefix : "") || "",
+    ...(lifecycle_days === undefined ? {} : { lifecycle_days }),
+  }
+}
+
+export async function createProject(input: CreateProjectInput): Promise<ProjectRecord> {
+  return requestJson("/api/v1/projects", { method: "POST", body: JSON.stringify(input) })
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  if (!UUID_PATTERN.test(projectId)) throw new ControlPlaneError(400, "project_id must be a UUID.")
+  await requestJson<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" })
+}
+
 const ENDPOINTS = {
   health: "/health",
   ready: "/ready",
@@ -315,6 +408,7 @@ const ENDPOINTS = {
   memoryStats: "/api/v1/memory/stats",
   storage: "/api/v1/storage",
   integrations: "/api/v1/integrations",
+  projects: "/api/v1/projects?limit=100",
 } as const
 
 type EndpointKey = keyof typeof ENDPOINTS

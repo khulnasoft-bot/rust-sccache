@@ -7,16 +7,24 @@ use uuid::Uuid;
 use crate::{error::ApiError, state::AppState};
 
 pub fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<(), ApiError> {
-    let Some(expected_hash) = state.admin_token_hash.as_ref() else {
+    if state.admin_token_hash.is_none() && state.rachce_token_hash.is_none() {
         return Err(ApiError::AuthenticationNotConfigured);
-    };
+    }
     let token = bearer_token(headers).ok_or(ApiError::Unauthorized)?;
     let supplied_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    if bool::from(expected_hash.ct_eq(&supplied_hash)) {
-        Ok(())
-    } else {
-        Err(ApiError::Unauthorized)
+
+    if let Some(expected_hash) = state.admin_token_hash.as_ref()
+        && bool::from(expected_hash.ct_eq(&supplied_hash))
+    {
+        return Ok(());
     }
+    // When RACHCE_TOKEN is configured as the global gate, it also grants admin access.
+    if let Some(expected_hash) = state.rachce_token_hash.as_ref()
+        && bool::from(expected_hash.ct_eq(&supplied_hash))
+    {
+        return Ok(());
+    }
+    Err(ApiError::Unauthorized)
 }
 
 pub async fn require_worker(headers: &HeaderMap, state: &AppState) -> Result<Uuid, ApiError> {
@@ -57,7 +65,7 @@ mod tests {
         let db = PgPoolOptions::new()
             .connect_lazy("postgres://user:pass@localhost/database")
             .expect("valid lazy pool URL");
-        AppState::new(db, token, 300)
+        AppState::new(db, token, None, 300)
     }
 
     #[tokio::test]

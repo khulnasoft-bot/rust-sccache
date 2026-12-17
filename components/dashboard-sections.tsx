@@ -1,13 +1,15 @@
 "use client"
 
+import { useState } from "react"
 import {
-  Activity, Box, Check, Cloud, Code2, Command, Cpu, Database, HardDrive,
+  Activity, AlertTriangle, Box, Check, Cloud, Code2, Command, Cpu, Database, HardDrive,
   Layers3, Plug, Server, Settings2, ShieldCheck, SlidersHorizontal, Terminal,
 } from "lucide-react"
 import type {
-  AuditEvent, DashboardSnapshot, ProviderStatus, StorageTier,
+  AuditEvent, DashboardSnapshot, ProjectRecord, ProviderStatus, StorageTier,
 } from "@/lib/control-plane"
 import { formatBytes, formatCount, formatPercent, formatTimestamp } from "@/lib/dashboard-format"
+import { postJson } from "@/lib/worker-client"
 import { CacheChart, MemoryChart } from "./dashboard-charts"
 import { ConnectionBanner, StatusPill, connectionLabel } from "./dashboard-status"
 import { IconType, iconMap } from "./dashboard-data"
@@ -159,6 +161,49 @@ function eventDetail(event: AuditEvent): string {
   return event.target_id ?? event.actor_id
 }
 
+function CacheFlushAction({ snapshot }: { snapshot: DashboardSnapshot }) {
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null)
+  const configured = snapshot.cacheStats?.status === "configured_no_telemetry" || snapshot.cacheHealth?.status === "configured_no_telemetry"
+
+  async function flush() {
+    setBusy(true)
+    setMessage(null)
+    try {
+      await postJson("/api/control-plane/cache/flush", {})
+      setMessage({ tone: "ok", text: "Flush request completed." })
+    } catch (error) {
+      setMessage({ tone: "error", text: error instanceof Error ? error.message : "Flush failed." })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="rounded-lg border border-border bg-card p-4 sm:p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[13px] font-medium">Cache control</h2>
+          <p className="mt-1 text-[10px] text-muted-foreground">
+            {configured
+              ? "Provider is configured but telemetry/flush client may be unavailable; the API fails closed."
+              : "No cache provider is configured. Flush is disabled until a real backend is connected."}
+          </p>
+        </div>
+        <button disabled={busy} onClick={flush} className="h-8 rounded-md border border-border px-3 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-50">
+          {busy ? "Flushing…" : "Flush cache"}
+        </button>
+      </div>
+      {message && (
+        <div role="status" className="mt-4 flex items-start gap-2 rounded-md border border-border bg-background/50 px-3 py-2 text-[11px]">
+          {message.tone === "error" ? <AlertTriangle className="mt-0.5 size-3.5 text-muted-foreground" /> : <Check className="mt-0.5 size-3.5 text-primary" />}
+          <span>{message.text}</span>
+        </div>
+      )}
+    </section>
+  )
+}
+
 export function EventsPanel({ events, emptyLabel = "No audit events recorded yet.", showHeader = true }: { events: AuditEvent[]; emptyLabel?: string; showHeader?: boolean }) {
   if (events.length === 0) {
     return <section className="rounded-lg border border-border bg-card p-6 text-center text-[11px] text-muted-foreground">{emptyLabel}</section>
@@ -186,6 +231,84 @@ type SectionPageProps = {
   onNavigate: (page: string) => void
   isRefreshing: boolean
   onRefresh: () => void
+}
+
+function ProjectsPanel({ snapshot, onRefresh }: { snapshot: DashboardSnapshot; onRefresh: () => void }) {
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [form, setForm] = useState({ name: "", slug: "", storage_provider: "s3", storage_bucket: "", storage_prefix: "", storage_region: "", storage_endpoint: "", cache_key_prefix: "", lifecycle_days: "30" })
+  const projects = snapshot.projects?.items ?? []
+
+  async function create(e: React.FormEvent) {
+    e.preventDefault()
+    setBusy(true); setError(null)
+    try {
+      const payload = { ...form, lifecycle_days: form.lifecycle_days ? Number(form.lifecycle_days) : undefined }
+      await postJson("/api/control-plane/projects", payload)
+      setOpen(false)
+      setForm({ name: "", slug: "", storage_provider: "s3", storage_bucket: "", storage_prefix: "", storage_region: "", storage_endpoint: "", cache_key_prefix: "", lifecycle_days: "30" })
+      onRefresh()
+    } catch (err) { setError(err instanceof Error ? err.message : "Could not create project.") }
+    finally { setBusy(false) }
+  }
+  async function remove(project: ProjectRecord) {
+    if (!confirm(`Delete project "${project.name}"?`)) return
+    setBusy(true); setError(null)
+    try {
+      const res = await fetch(`/api/control-plane/projects/${project.id}`, { method: "DELETE" })
+      if (!res.ok) {
+        const body = await res.json().catch(() => null) as { error?: { message?: string } } | null
+        throw new Error(body?.error?.message ?? `Delete failed (${res.status}).`)
+      }
+      onRefresh()
+    } catch (err) { setError(err instanceof Error ? err.message : "Could not delete project.") }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-lg border border-border bg-card p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div><h2 className="text-[13px] font-medium">Rust projects</h2><p className="mt-1 text-[10px] text-muted-foreground">Configure remote cache storage per project. Lifecycle rules expire old objects automatically on S3-compatible buckets.</p></div>
+          <button onClick={() => setOpen(v => !v)} className="h-8 rounded-md bg-primary px-3 text-[11px] font-medium text-primary-foreground hover:opacity-90">{open ? "Close" : "New project"}</button>
+        </div>
+        {open && (
+          <form onSubmit={create} className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-border bg-background/40 p-4 sm:grid-cols-2">
+            <label className="text-[10px] text-muted-foreground">Name<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
+            <label className="text-[10px] text-muted-foreground">Slug<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.slug} onChange={e => setForm({ ...form, slug: e.target.value })} placeholder="my-rust-app" required /></label>
+            <label className="text-[10px] text-muted-foreground">Storage provider<select className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.storage_provider} onChange={e => setForm({ ...form, storage_provider: e.target.value })}>{["s3","r2","gcs","azure_blob","local","none"].map(v => <option key={v} value={v}>{v}</option>)}</select></label>
+            <label className="text-[10px] text-muted-foreground">Bucket<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.storage_bucket} onChange={e => setForm({ ...form, storage_bucket: e.target.value })} /></label>
+            <label className="text-[10px] text-muted-foreground">Region<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.storage_region} onChange={e => setForm({ ...form, storage_region: e.target.value })} /></label>
+            <label className="text-[10px] text-muted-foreground">Endpoint (optional)<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.storage_endpoint} onChange={e => setForm({ ...form, storage_endpoint: e.target.value })} /></label>
+            <label className="text-[10px] text-muted-foreground">Storage prefix<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.storage_prefix} onChange={e => setForm({ ...form, storage_prefix: e.target.value })} placeholder="rustcache/" /></label>
+            <label className="text-[10px] text-muted-foreground">Cache key prefix<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" value={form.cache_key_prefix} onChange={e => setForm({ ...form, cache_key_prefix: e.target.value })} placeholder={form.slug || "project-slug"} /></label>
+            <label className="text-[10px] text-muted-foreground">Lifecycle expiration (days)<input className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground" type="number" min={1} max={3650} value={form.lifecycle_days} onChange={e => setForm({ ...form, lifecycle_days: e.target.value })} placeholder="30" /></label>
+            <div className="sm:col-span-2 flex items-center gap-3"><button disabled={busy} type="submit" className="h-8 rounded-md bg-primary px-3 text-[11px] font-medium text-primary-foreground disabled:opacity-50">{busy ? "Saving…" : "Create project"}</button>{error && <span className="text-[10px] text-muted-foreground">{error}</span>}</div>
+          </form>
+        )}
+        {error && !open && <p className="mt-3 text-[10px] text-muted-foreground">{error}</p>}
+      </section>
+      <section className="overflow-hidden rounded-lg border border-border bg-card">
+        <div className="border-b border-border p-4"><h2 className="text-[13px] font-medium">Registered projects</h2><p className="mt-1 text-[10px] text-muted-foreground">{projects.length} project(s)</p></div>
+        {projects.length === 0 ? (
+          <p className="p-6 text-center text-[11px] text-muted-foreground">No projects yet. Create one to configure remote cache storage per Rust project.</p>
+        ) : projects.map(project => (
+          <div key={project.id} className="flex flex-col gap-3 border-b border-border p-4 last:border-0 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2"><span className="text-[12px] font-medium">{project.name}</span><span className="rounded border border-border px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">{project.slug}</span></div>
+              <p className="mt-1 text-[10px] text-muted-foreground">{project.storage_provider} · {project.storage_bucket || "no bucket"} · {project.storage_region || "no region"}{project.storage_prefix ? ` · prefix ${project.storage_prefix}` : ""}{project.lifecycle_days ? ` · expires ${project.lifecycle_days}d` : " · no lifecycle rule"}</p>
+              <p className="mt-1 font-mono text-[9px] text-muted-foreground">cache key: {(project.cache_key_prefix || project.slug) + "::{"}target{"}"}::{'{'}hash{'}'}</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button onClick={() => { navigator.clipboard.writeText(`RUSTCACHE_PROJECT=${project.slug}\nRUSTCACHE_STORAGE_PROVIDER=${project.storage_provider}\nRUSTCACHE_STORAGE_BUCKET=${project.storage_bucket ?? ""}\nRUSTCACHE_STORAGE_REGION=${project.storage_region ?? ""}\nRUSTCACHE_STORAGE_PREFIX=${project.storage_prefix}\nRUSTCACHE_CACHE_KEY_PREFIX=${project.cache_key_prefix || project.slug}`) }} className="h-7 rounded-md border border-border px-2 text-[10px] text-muted-foreground hover:bg-accent">Copy env</button>
+              <button disabled={busy} onClick={() => remove(project)} className="h-7 rounded-md border border-border px-2 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-50">Delete</button>
+            </div>
+          </div>
+        ))}
+      </section>
+    </div>
+  )
 }
 
 export function SectionPage({ title, snapshot, search, onNavigate, isRefreshing, onRefresh }: SectionPageProps) {
@@ -221,6 +344,7 @@ export function SectionPage({ title, snapshot, search, onNavigate, isRefreshing,
       {title === "Configurations" && <ConfigurationPanel />}
       {title === "Alerts" && <AlertsPanel snapshot={snapshot} onRefresh={onRefresh} isRefreshing={isRefreshing} />}
       {title === "Settings" && <SettingsPanel snapshot={snapshot} />}
+      {title === "Projects" && <ProjectsPanel snapshot={snapshot} onRefresh={onRefresh} />}
       {isAnalytics && (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(300px,0.9fr)]">
           <section className="rounded-lg border border-border bg-card p-4 sm:p-5">
@@ -243,10 +367,12 @@ export function SectionPage({ title, snapshot, search, onNavigate, isRefreshing,
             <p className="mt-1 text-[10px] text-muted-foreground">Current provider utilization</p>
             <div className="mt-4"><MemoryChart cpuPercent={snapshot.memoryStats?.cpu_percent} activeEntries={snapshot.memoryStats?.active_entries} /></div>
           </section>
+          <div className="xl:col-span-2"><CacheFlushAction snapshot={snapshot} /></div>
         </div>
       )}
-      {!isWorkers && !isAnalytics && !isLogs && title !== "Configurations" && title !== "Alerts" && title !== "Settings" && (
+      {!isWorkers && !isAnalytics && !isLogs && title !== "Configurations" && title !== "Alerts" && title !== "Settings" && title !== "Projects" && (
         <>
+          {isStorage && <div className="mb-4"><CacheFlushAction snapshot={snapshot} /></div>}
           <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${panels.length === 3 ? "xl:grid-cols-3" : "xl:grid-cols-4"}`}>
             {panels.map((panel) => {
               const PanelIcon = panel.icon

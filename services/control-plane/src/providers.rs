@@ -11,6 +11,12 @@ pub struct Providers {
     pub cache: Option<String>,
     pub memory_server: Option<String>,
     pub s3_bucket: Option<String>,
+    #[allow(dead_code)]
+    pub s3_endpoint: Option<String>,
+    #[allow(dead_code)]
+    pub s3_region: Option<String>,
+    #[allow(dead_code)]
+    pub s3_force_path_style: bool,
     pub aws_region: Option<String>,
     pub aws_role_arn: Option<String>,
     pub aurora_dsql_endpoint: Option<String>,
@@ -27,6 +33,11 @@ impl Providers {
             cache: non_empty("RUSTCACHE_CACHE_PROVIDER"),
             memory_server: non_empty("RUSTCACHE_MEMORY_SERVER"),
             s3_bucket: non_empty("S3_BUCKET_NAME"),
+            s3_endpoint: non_empty("S3_ENDPOINT"),
+            s3_region: non_empty("S3_REGION").or_else(|| non_empty("AWS_REGION")),
+            s3_force_path_style: non_empty("S3_FORCE_PATH_STYLE")
+                .map(|value| value == "true" || value == "1")
+                .unwrap_or(false),
             aws_region: non_empty("AWS_REGION"),
             aws_role_arn: non_empty("AWS_ROLE_ARN"),
             aurora_dsql_endpoint: non_empty("AURORA_DSQL_ENDPOINT"),
@@ -145,6 +156,9 @@ mod tests {
             cache: Some("redis".to_owned()),
             memory_server: Some("memory-server".to_owned()),
             s3_bucket: Some("bucket".to_owned()),
+            s3_endpoint: Some("http://minio:9000".to_owned()),
+            s3_region: Some("us-east-1".to_owned()),
+            s3_force_path_style: true,
             aws_region: Some("us-east-1".to_owned()),
             aws_role_arn: Some("arn".to_owned()),
             aurora_dsql_endpoint: Some("dsql.example".to_owned()),

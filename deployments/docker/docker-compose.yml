@@ -1,0 +1,85 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: rustcache
+      POSTGRES_USER: rustcache
+      POSTGRES_PASSWORD: rustcache
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rustcache -d rustcache"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME:-rustcache}
+      CACHE_LIFECYCLE_DAYS: ${CACHE_LIFECYCLE_DAYS:-30}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin &&
+      mc mb --ignore-existing local/$${S3_BUCKET_NAME} &&
+      mc ilm rule add --expire-days $${CACHE_LIFECYCLE_DAYS} local/$${S3_BUCKET_NAME} || true &&
+      mc ilm rule ls local/$${S3_BUCKET_NAME} || true &&
+      exit 0
+      "
+
+  control-plane:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/control-plane.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://rustcache:rustcache@postgres:5432/rustcache
+      CONTROL_PLANE_BIND: 0.0.0.0:8080
+      CONTROL_PLANE_ADMIN_TOKEN: ${CONTROL_PLANE_ADMIN_TOKEN:-}
+      # When set, every incoming request must include Authorization: Bearer <RACHCE_TOKEN>.
+      RACHCE_TOKEN: ${RACHCE_TOKEN:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      # S3-compatible storage (MinIO)
+      RUSTCACHE_CACHE_PROVIDER: s3
+      S3_BUCKET_NAME: rustcache
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: minioadmin
+      S3_SECRET_ACCESS_KEY: minioadmin
+      S3_FORCE_PATH_STYLE: "true"
+      # OpenTelemetry (optional)
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-rustcache-control-plane}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-grpc}
+    ports:
+      - "8080:8080"
+
+volumes:
+  postgres_data:
+  minio_data:

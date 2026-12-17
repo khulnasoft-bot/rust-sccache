@@ -1,3 +1,5 @@
+export const runtime = "nodejs"
+
 import { NextRequest, NextResponse } from "next/server"
 import { loadDashboardSnapshot } from "@/lib/control-plane"
 import { buildConfigExport, CONFIG_EXPORT_KINDS, type ConfigExportKind } from "@/lib/config-export"

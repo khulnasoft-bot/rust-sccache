@@ -22,7 +22,7 @@ Admin endpoints require `Authorization: Bearer <CONTROL_PLANE_ADMIN_TOKEN>`. Wor
 | `GET` | `/api/v1/dashboard` | Admin | Real worker counts and explicit disconnected cache/provider values. |
 | `GET` | `/api/v1/cache/stats` | Admin | Cache status and nullable counters; no fabricated telemetry. |
 | `GET` | `/api/v1/cache/health` | Admin | Cache connection state. |
-| `POST` | `/api/v1/cache/flush` | Admin | Fails with `503 cache_provider_not_configured` until a cache provider is implemented; does not flush anything. |
+| `POST` | `/api/v1/cache/flush` | Admin | Fails closed. Returns `503 cache_provider_not_configured` when no backend is configured, or `503 cache_telemetry_unavailable` when configured without a flush client. No data is flushed in either case. |
 | `GET` | `/api/v1/memory/stats` | Admin | Memory-provider state; unavailable measurements are `null`. |
 | `GET` | `/api/v1/workers?limit=50&offset=0` | Admin | Paginated, non-revoked worker inventory. Limit `1..=100`; offset at most `1000000`. |
 | `POST` | `/api/v1/workers/register` | Admin | Registers a worker and returns its one-time worker token. |
