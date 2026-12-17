@@ -125,112 +125,92 @@ fn html_escape(value: &str) -> String {
 }
 
 async fn ui_index(State(state): State<AppState>) -> impl IntoResponse {
-    let workers = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT count(*), count(*) FILTER (WHERE last_heartbeat_at >= now() - interval '90 seconds'), count(*) FILTER (WHERE last_heartbeat_at < now() - interval '90 seconds') FROM public.control_plane_workers WHERE revoked_at IS NULL",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or((0, 0, 0));
+    let (workers, projects, db_status) = tokio::join!(
+        async {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT count(*), count(*) FILTER (WHERE last_heartbeat_at >= now() - interval '90 seconds'), count(*) FILTER (WHERE last_heartbeat_at < now() - interval '90 seconds') FROM public.control_plane_workers WHERE revoked_at IS NULL",
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or((0, 0, 0))
+        },
+        async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM public.control_plane_projects")
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(0)
+        },
+        async {
+            sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(&state.db)
+                .await
+                .map(|_| "connected")
+                .unwrap_or("unavailable")
+        }
+    );
 
-    let projects: i64 = sqlx::query_scalar("SELECT count(*) FROM public.control_plane_projects")
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-
-    let db_status = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.db)
-        .await
-        .map(|_| "connected")
-        .unwrap_or("unavailable");
-
-    let mut provider_rows = String::new();
-    let providers = [
-        ("neon_postgres", "connected".to_string(), true),
+    let providers: [(&str, &str, bool); 10] = [
+        ("neon_postgres", "connected", true),
         (
             "aurora_dsql",
-            state
-                .providers
-                .aurora_dsql_endpoint
-                .as_ref()
-                .map(|_| "configured_no_telemetry".to_string())
-                .unwrap_or_else(|| "not_configured".to_string()),
+            crate::providers::Providers::configured_status(&state.providers.aurora_dsql_endpoint),
             state.providers.aurora_dsql_configured(),
         ),
         (
             "aurora_postgres",
-            state
-                .providers
-                .aurora_postgres_url
-                .as_ref()
-                .map(|_| "configured_no_telemetry".to_string())
-                .unwrap_or_else(|| "not_configured".to_string()),
+            crate::providers::Providers::configured_status(&state.providers.aurora_postgres_url),
             state.providers.aurora_postgres_configured(),
         ),
         (
             "dynamodb",
-            state
-                .providers
-                .dynamodb_table
-                .as_ref()
-                .map(|_| "configured_no_telemetry".to_string())
-                .unwrap_or_else(|| "not_configured".to_string()),
+            crate::providers::Providers::configured_status(&state.providers.dynamodb_table),
             state.providers.dynamodb_configured(),
         ),
         (
             "opensearch_serverless",
-            state
-                .providers
-                .opensearch_serverless_endpoint
-                .as_ref()
-                .map(|_| "configured_no_telemetry".to_string())
-                .unwrap_or_else(|| "not_configured".to_string()),
+            crate::providers::Providers::configured_status(
+                &state.providers.opensearch_serverless_endpoint,
+            ),
             state.providers.opensearch_serverless_configured(),
         ),
         (
             "s3_tables",
-            state
-                .providers
-                .s3_tables_bucket
-                .as_ref()
-                .map(|_| "configured_no_telemetry".to_string())
-                .unwrap_or_else(|| "not_configured".to_string()),
+            crate::providers::Providers::configured_status(&state.providers.s3_tables_bucket),
             state.providers.s3_tables_configured(),
         ),
         (
             "s3_vectors",
-            state
-                .providers
-                .s3_vectors_bucket
-                .as_ref()
-                .map(|_| "configured_no_telemetry".to_string())
-                .unwrap_or_else(|| "not_configured".to_string()),
+            crate::providers::Providers::configured_status(&state.providers.s3_vectors_bucket),
             state.providers.s3_vectors_configured(),
         ),
         (
             "aws_cache",
-            state.providers.cache_status().to_string(),
+            state.providers.cache_status(),
             state.providers.cache_configured(),
         ),
         (
             "aws_s3",
-            state.providers.s3_status().to_string(),
+            state.providers.s3_status(),
             state.providers.s3_configured(),
         ),
         (
             "aws_ec2",
-            state.providers.aws_status().to_string(),
+            state.providers.aws_status(),
             state.providers.aws_configured(),
         ),
     ];
+    let mut provider_rows = String::with_capacity(providers.len() * 96);
     for (name, status, configured) in providers {
         let badge = if configured { "configured" } else { "off" };
-        provider_rows.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            provider_rows,
             "<tr><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td></tr>",
             html_escape(name),
-            html_escape(&status),
+            html_escape(status),
             badge,
             badge
-        ));
+        );
     }
 
     let body = format!(

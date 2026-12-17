@@ -3,13 +3,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use opentelemetry::metrics::{Counter, ObservableGauge};
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry::{global, KeyValue};
+use opentelemetry::{KeyValue, global};
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig};
+use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{Sampler, TracerProvider as SdkTracerProvider};
-use opentelemetry_sdk::Resource;
 use sysinfo::{ProcessesToUpdate, System};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub struct Telemetry {
     tracer_provider: Option<SdkTracerProvider>,
@@ -35,7 +35,9 @@ impl Telemetry {
             cache_misses: meter.u64_counter("rustcache.cache.misses").build(),
             cache_stores: meter.u64_counter("rustcache.cache.stores").build(),
             cache_errors: meter.u64_counter("rustcache.cache.errors").build(),
-            _process_cpu: meter.f64_observable_gauge("process.cpu.utilization").build(),
+            _process_cpu: meter
+                .f64_observable_gauge("process.cpu.utilization")
+                .build(),
             _process_memory: meter.u64_observable_gauge("process.memory.bytes").build(),
         }
     }
@@ -44,13 +46,15 @@ impl Telemetry {
         let resource = Resource::new(vec![
             KeyValue::new(
                 "service.name",
-                std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "rustcache-control-plane".to_owned()),
+                std::env::var("OTEL_SERVICE_NAME")
+                    .unwrap_or_else(|_| "rustcache-control-plane".to_owned()),
             ),
             KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
         ]);
 
         let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
-        let protocol = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").unwrap_or_else(|_| "grpc".to_owned());
+        let protocol =
+            std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").unwrap_or_else(|_| "grpc".to_owned());
 
         let (tracer_provider, tracer) = if otlp_endpoint.is_some() {
             let exporter = build_span_exporter(&protocol)?;
@@ -94,10 +98,22 @@ impl Telemetry {
         }
 
         let meter = global::meter("rustcache-control-plane");
-        let cache_hits = meter.u64_counter("rustcache.cache.hits").with_description("Cache hit count").build();
-        let cache_misses = meter.u64_counter("rustcache.cache.misses").with_description("Cache miss count").build();
-        let cache_stores = meter.u64_counter("rustcache.cache.stores").with_description("Cache store count").build();
-        let cache_errors = meter.u64_counter("rustcache.cache.errors").with_description("Cache error count").build();
+        let cache_hits = meter
+            .u64_counter("rustcache.cache.hits")
+            .with_description("Cache hit count")
+            .build();
+        let cache_misses = meter
+            .u64_counter("rustcache.cache.misses")
+            .with_description("Cache miss count")
+            .build();
+        let cache_stores = meter
+            .u64_counter("rustcache.cache.stores")
+            .with_description("Cache store count")
+            .build();
+        let cache_errors = meter
+            .u64_counter("rustcache.cache.errors")
+            .with_description("Cache error count")
+            .build();
 
         let process_cpu = meter
             .f64_observable_gauge("process.cpu.utilization")
@@ -132,7 +148,9 @@ impl Telemetry {
         if otlp_endpoint.is_some() {
             tracing::info!(protocol = %protocol, "OpenTelemetry export enabled");
         } else {
-            tracing::info!("OpenTelemetry export not configured; metrics/traces available locally only");
+            tracing::info!(
+                "OpenTelemetry export not configured; metrics/traces available locally only"
+            );
         }
 
         Ok(Self {
@@ -167,9 +185,20 @@ fn build_span_exporter(protocol: &str) -> Result<SpanExporter> {
         .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
         .context("OTEL_EXPORTER_OTLP_ENDPOINT must be set when OpenTelemetry export is enabled")?;
     match protocol {
-        "grpc" => Ok(SpanExporter::builder().with_tonic().with_endpoint(endpoint).build()?),
-        "http/protobuf" => Ok(SpanExporter::builder().with_http().with_protocol(opentelemetry_otlp::Protocol::HttpBinary).with_endpoint(endpoint).build()?),
-        "http/json" => Ok(SpanExporter::builder().with_http().with_protocol(opentelemetry_otlp::Protocol::HttpJson).with_endpoint(endpoint).build()?),
+        "grpc" => Ok(SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(endpoint)
+            .build()?),
+        "http/protobuf" => Ok(SpanExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .with_endpoint(endpoint)
+            .build()?),
+        "http/json" => Ok(SpanExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpJson)
+            .with_endpoint(endpoint)
+            .build()?),
         other => anyhow::bail!("unsupported OTEL_EXPORTER_OTLP_PROTOCOL: {other}"),
     }
 }
@@ -179,9 +208,20 @@ fn build_metric_exporter(protocol: &str) -> Result<MetricExporter> {
         .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
         .context("OTEL_EXPORTER_OTLP_ENDPOINT must be set when OpenTelemetry export is enabled")?;
     match protocol {
-        "grpc" => Ok(MetricExporter::builder().with_tonic().with_endpoint(endpoint).build()?),
-        "http/protobuf" => Ok(MetricExporter::builder().with_http().with_protocol(opentelemetry_otlp::Protocol::HttpBinary).with_endpoint(endpoint).build()?),
-        "http/json" => Ok(MetricExporter::builder().with_http().with_protocol(opentelemetry_otlp::Protocol::HttpJson).with_endpoint(endpoint).build()?),
+        "grpc" => Ok(MetricExporter::builder()
+            .with_tonic()
+            .with_endpoint(endpoint)
+            .build()?),
+        "http/protobuf" => Ok(MetricExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .with_endpoint(endpoint)
+            .build()?),
+        "http/json" => Ok(MetricExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpJson)
+            .with_endpoint(endpoint)
+            .build()?),
         other => anyhow::bail!("unsupported OTEL_EXPORTER_OTLP_PROTOCOL: {other}"),
     }
 }

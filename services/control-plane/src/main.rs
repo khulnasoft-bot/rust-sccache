@@ -7,10 +7,10 @@ mod rate_limit;
 mod state;
 mod telemetry;
 
+use crate::{api::router, config::Config, state::AppState, telemetry::Telemetry};
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
-use crate::{api::router, config::Config, state::AppState, telemetry::Telemetry};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -67,9 +67,12 @@ async fn main() -> Result<()> {
     }
 
     // Flush held spans/metrics for up to 5 seconds.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || {
-        telemetry.shutdown();
-    }))
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            telemetry.shutdown();
+        }),
+    )
     .await;
     tracing::info!("telemetry flushed; shutdown complete");
     Ok(())
