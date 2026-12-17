@@ -62,3 +62,26 @@ Errors use `{ "error": { "code": "...", "message": "..." } }`. Common codes incl
 ## Current provider boundary
 
 The Neon connection and worker/audit tables are real. AWS EC2, ElastiCache/Valkey, S3, and the upstream cache daemon are not connected by this API increment. Their endpoints return `not_configured`/`null` state, and destructive cache operations are disabled until a real provider implementation and authorization path are added. No AWS resources are created by the service.
+
+## Dashboard wiring
+
+The Next.js dashboard reads the control plane **on the server**, so the administrative token is never sent to a browser. Configure the dashboard runtime with:
+
+- `CONTROL_PLANE_URL` — base URL of this service, default `http://127.0.0.1:8080`.
+- `CONTROL_PLANE_ADMIN_TOKEN` — the same value as the control plane's admin token. Without it the dashboard renders explicit disconnected/unavailable states and no sample telemetry.
+
+The dashboard fetches the read-only endpoints (`/health`, `/ready`, `/api/v1/dashboard`, `/api/v1/workers`, `/api/v1/events`, cache, memory, storage, AWS, and integrations views) with `cache: "no-store"` on every page request. The Refresh button re-runs the server render. Unauthorized, unreachable, or partially available views are reported in the UI; provider metrics that the control plane does not measure are shown as `—` rather than estimated.
+
+Worker registration, token rotation, and revocation go through same-origin, JSON-only Next.js route handlers under `/api/control-plane/workers`. These handlers validate input, require a matching `Origin` header, forward the admin token from server environment, and return upstream status codes (including the one-time worker token). The browser never receives the administrative credential.
+
+The Configurations panel uses same-origin `GET /api/control-plane/config?kind=state|env|ci` to generate credential-free preview/download artifacts from the live snapshot. The route accepts a matching `Origin` or `Sec-Fetch-Site: same-origin` and never returns environment secrets.
+
+### Rust provider configuration
+
+The control plane reads `RUSTCACHE_CACHE_PROVIDER`, `RUSTCACHE_MEMORY_SERVER`, `S3_BUCKET_NAME`, `AWS_REGION`, and `AWS_ROLE_ARN` to report which backends are configured. Endpoints never fabricate counters: when a backend is configured but the Rust process has no telemetry client, the status is `configured_no_telemetry` and all metrics remain `null`. `cache/flush` fails closed with `cache_telemetry_unavailable` in that case, and with `cache_provider_not_configured` when no backend is set. Real AWS inventory is read server-side by the dashboard using Vercel OIDC federation.
+
+### AWS inventory via Vercel OIDC
+
+When `AWS_ROLE_ARN` and a Vercel OIDC token are available, the dashboard server exchanges the token with AWS STS `AssumeRoleWithWebIdentity` and caches the short-lived credentials until just before expiry. On Vercel, `@vercel/oidc` reads the platform-issued token automatically; locally, `VERCEL_OIDC_TOKEN` can supply a short-lived token. The role's trust policy must allow the Vercel OIDC issuer and subject.
+
+Inventory is scoped to what the role can actually read: `HeadBucket`/`ListObjectsV2` on `S3_BUCKET_NAME` (or the bucket in `AWS_RESOURCE_ARN`), plus best-effort `DescribeInstances` and `DescribeCacheClusters`. Each service reports its own state (`connected` or the denial reason) so a role without EC2/ElastiCache permissions never appears fully connected. No AWS credentials are ever sent to the browser.

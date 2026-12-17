@@ -201,19 +201,61 @@ async fn dashboard(
                 status: "connected",
             },
             ProviderStatus {
+                name: "aurora_dsql",
+                configured: state.providers.aurora_dsql_configured(),
+                status: crate::providers::Providers::configured_status(
+                    &state.providers.aurora_dsql_endpoint,
+                ),
+            },
+            ProviderStatus {
+                name: "aurora_postgres",
+                configured: state.providers.aurora_postgres_configured(),
+                status: crate::providers::Providers::configured_status(
+                    &state.providers.aurora_postgres_url,
+                ),
+            },
+            ProviderStatus {
+                name: "dynamodb",
+                configured: state.providers.dynamodb_configured(),
+                status: crate::providers::Providers::configured_status(
+                    &state.providers.dynamodb_table,
+                ),
+            },
+            ProviderStatus {
+                name: "opensearch_serverless",
+                configured: state.providers.opensearch_serverless_configured(),
+                status: crate::providers::Providers::configured_status(
+                    &state.providers.opensearch_serverless_endpoint,
+                ),
+            },
+            ProviderStatus {
+                name: "s3_tables",
+                configured: state.providers.s3_tables_configured(),
+                status: crate::providers::Providers::configured_status(
+                    &state.providers.s3_tables_bucket,
+                ),
+            },
+            ProviderStatus {
+                name: "s3_vectors",
+                configured: state.providers.s3_vectors_configured(),
+                status: crate::providers::Providers::configured_status(
+                    &state.providers.s3_vectors_bucket,
+                ),
+            },
+            ProviderStatus {
                 name: "aws_cache",
-                configured: false,
-                status: "not_configured",
+                configured: state.providers.cache_configured(),
+                status: state.providers.cache_status(),
             },
             ProviderStatus {
                 name: "aws_s3",
-                configured: false,
-                status: "not_configured",
+                configured: state.providers.s3_configured(),
+                status: state.providers.s3_status(),
             },
             ProviderStatus {
                 name: "aws_ec2",
-                configured: false,
-                status: "not_configured",
+                configured: state.providers.aws_configured(),
+                status: state.providers.aws_status(),
             },
         ],
     }))
@@ -226,8 +268,8 @@ async fn cache_stats(
     require_admin(&headers, &state)?;
     Ok(Json(json!({
         "connected": false,
-        "status": "not_configured",
-        "provider": null,
+        "status": state.providers.cache_status(),
+        "provider": state.providers.cache.as_deref(),
         "hits": null,
         "misses": null,
         "hit_ratio": null,
@@ -243,9 +285,11 @@ async fn cache_health(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&headers, &state)?;
-    Ok(Json(
-        json!({ "connected": false, "status": "disconnected", "provider": null }),
-    ))
+    Ok(Json(json!({
+        "connected": false,
+        "status": state.providers.cache_status(),
+        "provider": state.providers.cache.as_deref(),
+    })))
 }
 
 async fn cache_flush(
@@ -253,10 +297,17 @@ async fn cache_flush(
     State(state): State<AppState>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&headers, &state)?;
-    Err(ApiError::ServiceUnavailable(
-        "cache_provider_not_configured",
-        "No cache backend is configured; no flush was performed.",
-    ))
+    if state.providers.cache_configured() {
+        Err(ApiError::ServiceUnavailable(
+            "cache_telemetry_unavailable",
+            "The cache backend is configured but no flush client is available; no flush was performed.",
+        ))
+    } else {
+        Err(ApiError::ServiceUnavailable(
+            "cache_provider_not_configured",
+            "No cache backend is configured; no flush was performed.",
+        ))
+    }
 }
 
 async fn memory_stats(
@@ -266,7 +317,7 @@ async fn memory_stats(
     require_admin(&headers, &state)?;
     Ok(Json(json!({
         "connected": false,
-        "status": "not_configured",
+        "status": state.providers.memory_status(),
         "cpu_percent": null,
         "memory_bytes": null,
         "allocated_bytes": null,
@@ -635,8 +686,8 @@ async fn storage_status(
         "connected": false,
         "tiers": [
             { "name": "L0", "provider": "worker_local_disk", "status": "not_configured", "bytes_used": null },
-            { "name": "L1", "provider": "aws_elasticache", "status": "not_configured", "bytes_used": null },
-            { "name": "L2", "provider": "aws_s3", "status": "not_configured", "bytes_used": null }
+            { "name": "L1", "provider": "aws_elasticache", "status": state.providers.cache_status(), "bytes_used": null },
+            { "name": "L2", "provider": "aws_s3", "status": state.providers.s3_status(), "bytes_used": null }
         ]
     })))
 }
@@ -646,9 +697,13 @@ async fn aws_instances(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&headers, &state)?;
-    Ok(Json(
-        json!({ "connected": false, "status": "not_configured", "instances": [] }),
-    ))
+    Ok(Json(json!({
+        "connected": false,
+        "status": state.providers.aws_status(),
+        "instances": [],
+        "region": state.providers.aws_region(),
+        "source": "dashboard_oidc_inventory"
+    })))
 }
 
 async fn integrations(
@@ -656,12 +711,25 @@ async fn integrations(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&headers, &state)?;
+    let configured = |name: &str, value: bool| {
+        if value {
+            format!("{name} · configured, no telemetry")
+        } else {
+            name.to_owned()
+        }
+    };
     Ok(Json(json!({
         "items": [
             { "name": "neon_postgres", "connected": true, "purpose": "Control-plane metadata and worker registry" },
-            { "name": "aws_ec2", "connected": false, "purpose": "Worker infrastructure inventory" },
-            { "name": "aws_elasticache", "connected": false, "purpose": "Shared artifact cache" },
-            { "name": "aws_s3", "connected": false, "purpose": "Durable artifact storage" }
+            { "name": "aurora_dsql", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.aurora_dsql_endpoint), "purpose": configured("Amazon Aurora DSQL", state.providers.aurora_dsql_configured()) },
+            { "name": "aurora_postgres", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.aurora_postgres_url), "purpose": configured("Amazon Aurora PostgreSQL", state.providers.aurora_postgres_configured()) },
+            { "name": "dynamodb", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.dynamodb_table), "purpose": configured("Amazon DynamoDB", state.providers.dynamodb_configured()) },
+            { "name": "opensearch_serverless", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.opensearch_serverless_endpoint), "purpose": configured("Amazon OpenSearch Serverless", state.providers.opensearch_serverless_configured()) },
+            { "name": "s3_tables", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.s3_tables_bucket), "purpose": configured("Amazon S3 Tables", state.providers.s3_tables_configured()) },
+            { "name": "s3_vectors", "connected": false, "status": crate::providers::Providers::configured_status(&state.providers.s3_vectors_bucket), "purpose": configured("Amazon S3 Vectors", state.providers.s3_vectors_configured()) },
+            { "name": "aws_ec2", "connected": false, "purpose": if state.providers.aws_configured() { "Worker infrastructure inventory · configured via OIDC" } else { "Worker infrastructure inventory" } },
+            { "name": "aws_elasticache", "connected": false, "purpose": if state.providers.cache_configured() { "Shared artifact cache · configured, no telemetry" } else { "Shared artifact cache" } },
+            { "name": "aws_s3", "connected": false, "purpose": if state.providers.s3_configured() { "Durable artifact storage · configured via OIDC" } else { "Durable artifact storage" } }
         ]
     })))
 }
@@ -821,6 +889,17 @@ mod tests {
         AppState::new(db, admin_token, requests_per_minute)
     }
 
+    fn test_state_with_providers(
+        admin_token: Option<&str>,
+        requests_per_minute: u32,
+        providers: crate::providers::Providers,
+    ) -> AppState {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@localhost/database")
+            .expect("valid lazy pool URL");
+        AppState::with_providers(db, admin_token, requests_per_minute, providers)
+    }
+
     #[tokio::test]
     async fn health_route_is_public() {
         use tower::ServiceExt;
@@ -869,6 +948,69 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["error"]["code"], "cache_provider_not_configured");
+    }
+
+    #[tokio::test]
+    async fn cache_stats_report_configured_provider_without_fake_telemetry() {
+        use tower::ServiceExt;
+
+        let token = "a-random-32-byte-minimum-admin-token-value";
+        let app = router(test_state_with_providers(
+            Some(token),
+            300,
+            crate::providers::Providers {
+                cache: Some("redis".to_owned()),
+                memory_server: Some("memory-server".to_owned()),
+                s3_bucket: Some("bucket".to_owned()),
+                aws_region: Some("us-east-1".to_owned()),
+                aws_role_arn: Some("arn:aws:iam::123456789012:role/example".to_owned()),
+                ..Default::default()
+            },
+        ));
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/cache/stats")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8_192)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["connected"], false);
+        assert_eq!(value["status"], "configured_no_telemetry");
+        assert_eq!(value["provider"], "redis");
+        assert!(value["hits"].is_null());
+        assert!(value["lookup_latency_ms"]["p95"].is_null());
+    }
+
+    #[tokio::test]
+    async fn configured_cache_flush_fails_closed_without_client() {
+        use tower::ServiceExt;
+
+        let token = "a-random-32-byte-minimum-admin-token-value";
+        let app = router(test_state_with_providers(
+            Some(token),
+            300,
+            crate::providers::Providers {
+                cache: Some("redis".to_owned()),
+                ..Default::default()
+            },
+        ));
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/cache/flush")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 4_096)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["code"], "cache_telemetry_unavailable");
     }
 
     #[tokio::test]

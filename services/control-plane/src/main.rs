@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod config;
 mod error;
+mod providers;
 mod rate_limit;
 mod state;
 

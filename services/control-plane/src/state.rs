@@ -2,7 +2,7 @@ use prometheus::{CounterVec, Gauge, Registry};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use crate::rate_limit::RateLimiter;
+use crate::{providers::Providers, rate_limit::RateLimiter};
 
 pub struct Metrics {
     pub registry: Registry,
@@ -47,10 +47,20 @@ pub struct AppState {
     pub limiter: std::sync::Arc<RateLimiter>,
     pub requests_per_minute: u32,
     pub metrics: std::sync::Arc<Metrics>,
+    pub providers: std::sync::Arc<Providers>,
 }
 
 impl AppState {
     pub fn new(db: PgPool, admin_token: Option<&str>, requests_per_minute: u32) -> Self {
+        Self::with_providers(db, admin_token, requests_per_minute, Providers::from_env())
+    }
+
+    pub fn with_providers(
+        db: PgPool,
+        admin_token: Option<&str>,
+        requests_per_minute: u32,
+        providers: Providers,
+    ) -> Self {
         let admin_token_hash = admin_token.map(|token| Sha256::digest(token.as_bytes()).into());
         Self {
             db,
@@ -58,6 +68,7 @@ impl AppState {
             limiter: std::sync::Arc::new(RateLimiter::default()),
             requests_per_minute,
             metrics: std::sync::Arc::new(Metrics::new()),
+            providers: std::sync::Arc::new(providers),
         }
     }
 }

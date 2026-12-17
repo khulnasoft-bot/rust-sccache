@@ -9,7 +9,6 @@ const geistMono = Geist_Mono({ subsets: ['latin'], variable: '--font-geist-mono'
 export const metadata: Metadata = {
   title: 'RustCache — Compilation Cache Control Plane',
   description: 'A developer dashboard for multi-tier Rust and compiler artifact caching infrastructure.',
-  generator: 'v0.app',
   icons: {
     icon: [
       {
